@@ -59,3 +59,40 @@ ax_nucleation.set(
 ax_nucleation.legend()
 
 plt.show()
+
+# Reference batch conditions
+temperature = 15.0       # °C
+c0 = 8.0                 # g/kg of dissolved Optimus
+mass_basis_kg = 1.0      # kg, assumed calculation basis
+simulation_end_time = 86400.0  # s
+
+# Seed properties
+seed_mass = 1.0          # g
+seed_mean = 100.0        # µm
+seed_std = 10.0          # µm
+crystal_density = 1.11e-12  # g/µm³
+shape_factor = np.pi / 4
+
+# Size grid
+bin_width = 1.0          # µm
+max_size = 500.0         # µm
+bin_edges = np.arange(0.0, max_size + bin_width, bin_width)
+bin_centres = (bin_edges[:-1] + bin_edges[1:]) / 2
+
+# Convert the seed distribution into crystal counts per bin
+seed_weights = np.exp(-0.5 * ((bin_centres - seed_mean) / seed_std) ** 2)
+mass_per_crystal = crystal_density * shape_factor * bin_centres**3
+seed_counts = seed_weights * (seed_mass / np.dot(seed_weights, mass_per_crystal))
+
+# Initial solubility, supersaturation and rates
+c_star = 3.37 * np.exp(0.0359 * temperature)
+S0 = c0 / c_star
+G0 = growth_rate(S0, k1, k2)
+J0 = nucleation_rate(S0, A, B)
+
+print(f"Equilibrium concentration: {c_star:.3f} g/kg")
+print(f"Initial supersaturation:   {S0:.3f}")
+print(f"Initial growth rate:       {G0:.3f} µm/s")
+print(f"Initial nucleation rate:   {J0:.3e} crystals/(kg·s)")
+print(f"Total seed count:          {seed_counts.sum():,.0f}")
+print(f"Reconstructed seed mass:   {np.dot(seed_counts, mass_per_crystal):.6f} g")

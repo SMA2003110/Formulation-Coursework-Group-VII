@@ -1,6 +1,7 @@
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import curve_fit
+from scipy.integrate import solve_ivp
 
 
 def growth_rate(S, k1, k2):
@@ -58,12 +59,11 @@ ax_nucleation.set(
 )
 ax_nucleation.legend()
 
-plt.show()
 
 # Reference batch conditions
 temperature = 15.0       # °C
 c0 = 8.0                 # g/kg of dissolved Optimus
-mass_basis_kg = 1.0      # kg, assumed calculation basis
+mass_basis_kg = 1.0      # kg
 simulation_end_time = 86400.0  # s
 
 # Seed properties
@@ -80,9 +80,13 @@ bin_edges = np.arange(0.0, max_size + bin_width, bin_width)
 bin_centres = (bin_edges[:-1] + bin_edges[1:]) / 2
 
 # Convert the seed distribution into crystal counts per bin
-seed_weights = np.exp(-0.5 * ((bin_centres - seed_mean) / seed_std) ** 2)
-mass_per_crystal = crystal_density * shape_factor * bin_centres**3
-seed_counts = seed_weights * (seed_mass / np.dot(seed_weights, mass_per_crystal))
+seed_weights = np.exp(-0.5 * ((bin_centres - seed_mean) / seed_std) ** 2) # Relative Counts
+mass_per_crystal = (crystal_density * shape_factor * bin_centres**3) # Mass of 1 crystal in each bin
+
+# Sum each weight times its crystal mass to get the trial mass.
+# Divide the target seed mass by the trial mass to get the scaling factor
+# Multiply each weight by that factor to get the crystal count in its bin
+seed_counts = seed_weights * (seed_mass / np.dot(seed_weights, mass_per_crystal)) 
 
 # Initial solubility, supersaturation and rates
 c_star = 3.37 * np.exp(0.0359 * temperature)

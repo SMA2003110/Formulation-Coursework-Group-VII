@@ -138,8 +138,7 @@ def population_balance(t, counts):
     dcounts_dt[:-1] -= transfers
     dcounts_dt[1:] += transfers
 
-    # Convert nucleation from crystals per kg per second to crystals per
-    # second for the whole batch, then add them to the smallest bin.
+    # Convert nucleation from crystals per kg per second to crystals per second for the whole batch, then add them to the smallest bin.
     dcounts_dt[0] += J * mass_basis_kg
     return dcounts_dt
 
@@ -197,3 +196,99 @@ max_last_bin_count = solution.y[-1, :].max()
 print(f"Maximum count in the largest bin: {max_last_bin_count:.2e}")
 
 plt.show()
+
+# Start the moments model with the same seeds as the size-bin model.
+# For each moment, multiply each bin count by the corresponding power of its midpoint size, then add the results across all bins.
+initial_moments = np.array([
+    seed_counts.sum(),
+    np.dot(seed_counts, bin_centres),
+    np.dot(seed_counts, bin_centres**2),
+    np.dot(seed_counts, bin_centres**3),
+])
+
+mu0, mu1, mu2, mu3 = initial_moments
+
+# Check that the moments recover the original mean size and seed mass.
+print(f"Mean seed size from moments: {mu1 / mu0:.2f} µm")
+print(f"Seed mass from moments:     {crystal_density * shape_factor * mu3:.6f} g")
+
+def moment_balance(t, moments):
+    mu0, mu1, mu2, mu3 = moments
+
+    # Convert the third moment to solid mass, then use the mass balance
+    # to find the current dissolved concentration and supersaturation.
+    crystal_mass = crystal_density * shape_factor * mu3
+    concentration = dissolved_concentration(crystal_mass)
+    supersaturation = concentration / c_star
+
+    G = growth_rate(supersaturation, k1, k2)
+    J = nucleation_rate(supersaturation, A, B)
+
+    # Nucleation adds crystals at zero size in the lecture model.
+    # Multiply J by the kg basis to get new crystals per second for the batch.
+    dmu0_dt = J * mass_basis_kg
+
+    # Growth changes the size moments according to dm_j/dt = j * G * m_(j-1).
+    dmu1_dt = G * mu0
+    dmu2_dt = 2 * G * mu1
+    dmu3_dt = 3 * G * mu2
+
+    return np.array([dmu0_dt, dmu1_dt, dmu2_dt, dmu3_dt])
+
+# Start with the four seed moments and save results at the same times as the size-bin simulation so we can compare them point by point.
+moment_solution = solve_ivp(
+    moment_balance,
+    (0.0, simulation_end_time),
+    initial_moments,
+    t_eval=output_times,
+    rtol=1e-7,
+    atol=1e-9,
+)
+
+if not moment_solution.success:
+    raise RuntimeError(moment_solution.message)
+
+# Each row holds one moment across all saved times.
+mu0_over_time, mu1_over_time, mu2_over_time, mu3_over_time = moment_solution.y
+
+# Convert the third moment to solid mass, then calculate how much Optimus
+# remains dissolved using the same mass balance as the size-bin model.
+moment_crystal_mass = crystal_density * shape_factor * mu3_over_time
+moment_concentration = dissolved_concentration(moment_crystal_mass)
+
+# Divide the sum of crystal lengths by the number of crystals at each time.
+moment_mean_size = mu1_over_time / mu0_over_time
+
+print(f"Initial mean size from moments: {moment_mean_size[0]:.2f} µm")
+print(f"Final mean size from moments:   {moment_mean_size[-1]:.2f} µm")
+
+# Multiply each bin count by its midpoint to get the total crystal length.
+# Divide by the total number of crystals to get the mean size at each time.
+bin_mean_size = (bin_centres @ solution.y) / solution.y.sum(axis=0)
+
+# Compare the predictions at matching times and report their largest gaps.
+concentration_gap = np.abs(concentration_over_time - moment_concentration)
+mean_size_gap = np.abs(bin_mean_size - moment_mean_size)
+
+print(f"Maximum concentration difference: {concentration_gap.max():.4f} g/kg")
+print(f"Maximum mean-size difference:     {mean_size_gap.max():.3f} µm")
+print(f"Final mean size, bins:            {bin_mean_size[-1]:.3f} µm")
+print(f"Final mean size, moments:         {moment_mean_size[-1]:.3f} µm")
+
+fig_compare, (ax_c, ax_mean) = plt.subplots(
+    1, 2, figsize=(10, 4), layout="constrained"
+)
+
+ax_c.plot(solution.t, concentration_over_time, label="Size bins")
+ax_c.plot(moment_solution.t, moment_concentration, "--", label="Moments")
+ax_c.set(ylabel="Dissolved Optimus (g/kg)", title="Liquid concentration")
+
+ax_mean.plot(solution.t, bin_mean_size, label="Size bins")
+ax_mean.plot(moment_solution.t, moment_mean_size, "--", label="Moments")
+ax_mean.set(ylabel="Number-weighted mean size (µm)", title="Mean crystal size")
+
+# Use the same time scale on both panels to show the early changes.
+for ax in (ax_c, ax_mean):
+    ax.set_xscale("symlog", linthresh=1)
+    ax.set_xlabel("Time (s)")
+    ax.legend()

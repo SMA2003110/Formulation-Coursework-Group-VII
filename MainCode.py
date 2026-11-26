@@ -1,6 +1,7 @@
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.integrate import solve_ivp
+from scipy.interpolate import PchipInterpolator
 from scipy.optimize import curve_fit
 
 
@@ -76,24 +77,24 @@ shape_factor = np.pi / 4
 # Size grid
 bin_width = 1.0              # µm
 max_size = 500.0             # µm
-bin_edges = np.arange(0.0, max_size + bin_width, bin_width)
-bin_centres = (bin_edges[:-1] + bin_edges[1:]) / 2
 
-# Use the bell curve to set the relative count in each bin.
-seed_weights = np.exp(-0.5 * ((bin_centres - seed_mean) / seed_std) ** 2)
-# Use each bin midpoint to estimate the mass of one crystal in that bin.
-mass_per_crystal = crystal_density * shape_factor * bin_centres**3
 
-# Treat the bell-curve weights as trial crystal counts.
-# Multiply each trial count by the mass of one crystal in its bin,
-# then add the results to get the total trial mass.
-trial_mass = np.dot(seed_weights, mass_per_crystal)
+def build_size_grid(size_step):
+    edges = np.linspace(0.0, max_size, round(max_size / size_step) + 1)
+    sizes = (edges[:-1] + edges[1:]) / 2
+    particle_masses = crystal_density * shape_factor * sizes**3
 
-# Divide the given seed mass by the trial mass to get the scaling factor.
-scale_factor = seed_mass / trial_mass
+    # The bell curve gives relative counts. Multiply each trial count by the
+    # mass of one crystal in its bin and sum to get the total trial mass.
+    weights = np.exp(-0.5 * ((sizes - seed_mean) / seed_std) ** 2)
+    trial_mass = np.dot(weights, particle_masses)
 
-# Multiply each trial count by that factor to get its bin's initial count.
-seed_counts = seed_weights * scale_factor
+    # Scale all counts by the same factor so their masses add up to 1 g.
+    initial_counts = weights * (seed_mass / trial_mass)
+    return edges, sizes, particle_masses, initial_counts
+
+
+bin_edges, bin_centres, mass_per_crystal, seed_counts = build_size_grid(bin_width)
 
 c_star = 3.37 * np.exp(0.0359 * temperature)
 S0 = c0 / c_star
@@ -109,29 +110,35 @@ print(f"Reconstructed seed mass:   {np.dot(seed_counts, mass_per_crystal):.6f} g
 
 
 # Simulate the reference batch
-def dissolved_concentration(crystal_mass):
+def dissolved_concentration(crystal_mass, initial_concentration=c0):
     # Subtract the original seed mass to find how much Optimus left the liquid.
     mass_removed_from_liquid = crystal_mass - seed_mass
     # Convert the removed mass to g/kg and subtract it from the starting concentration.
-    return c0 - mass_removed_from_liquid / mass_basis_kg
+    return initial_concentration - mass_removed_from_liquid / mass_basis_kg
 
 
-def population_balance(t, counts):
+def fitted_growth(supersaturation):
+    return growth_rate(supersaturation, k1, k2)
+
+
+def population_balance(
+    t, counts, particle_masses, size_step, initial_concentration, equilibrium, growth_model
+):
     # Multiply each bin count by its mass per crystal and add up the solid mass.
-    crystal_mass = np.dot(counts, mass_per_crystal)
-    concentration = dissolved_concentration(crystal_mass)
+    crystal_mass = np.dot(counts, particle_masses)
+    concentration = dissolved_concentration(crystal_mass, initial_concentration)
 
     # Divide by the equilibrium concentration to get the current supersaturation.
-    supersaturation = concentration / c_star
+    supersaturation = concentration / equilibrium
 
-    # Use the fitted equations to calculate the current rates.
-    G = growth_rate(supersaturation, k1, k2)
+    # Use the selected growth model and the fitted primary nucleation equation.
+    G = growth_model(supersaturation)
     J = nucleation_rate(supersaturation, A, B)
 
     # Divide the growth rate (µm/s) by the bin width (µm) to get a rate in 1/s.
     # Multiply by each source bin's count to estimate how many crystals
     # cross into the next larger bin per second.
-    transfers = (G / bin_width) * counts[:-1]
+    transfers = (G / size_step) * counts[:-1]
 
     # Subtract each transfer from its source bin and add it to the next bin.
     dcounts_dt = np.zeros_like(counts)
@@ -149,6 +156,7 @@ solution = solve_ivp(
     population_balance,
     (0.0, simulation_end_time),
     seed_counts,
+    args=(mass_per_crystal, bin_width, c0, c_star, fitted_growth),
     t_eval=output_times,
     rtol=1e-7,
     atol=1e-9,
@@ -195,7 +203,6 @@ ax_sizes.legend()
 max_last_bin_count = solution.y[-1, :].max()
 print(f"Maximum count in the largest bin: {max_last_bin_count:.2e}")
 
-plt.show()
 
 # Start the moments model with the same seeds as the size-bin model.
 # For each moment, multiply each bin count by the corresponding power of its midpoint size, then add the results across all bins.
@@ -292,3 +299,234 @@ for ax in (ax_c, ax_mean):
     ax.set_xscale("symlog", linthresh=1)
     ax.set_xlabel("Time (s)")
     ax.legend()
+
+# Reference grid convergence against the method of moments.
+moment_variance = mu2_over_time / mu0_over_time - moment_mean_size**2
+moment_final_sd = np.sqrt(max(0.0, moment_variance[-1]))
+print("\nReference grid convergence against the method of moments")
+print(" Bin (µm)   Max c error (g/kg)   Max mean error (µm)   Final SD (µm)   Order c / mean")
+
+previous_errors = None
+for size_step in (2 * bin_width, bin_width, bin_width / 2, bin_width / 4):
+    if size_step == bin_width:
+        sizes, particle_masses, grid_solution = bin_centres, mass_per_crystal, solution
+    else:
+        _, sizes, particle_masses, initial_counts = build_size_grid(size_step)
+        grid_solution = solve_ivp(
+            population_balance,
+            (0.0, simulation_end_time),
+            initial_counts,
+            args=(particle_masses, size_step, c0, c_star, fitted_growth),
+            t_eval=output_times,
+            rtol=1e-7,
+            atol=1e-9,
+        )
+        if not grid_solution.success:
+            raise RuntimeError(grid_solution.message)
+
+    # Compare concentration and mean size at the same saved times.
+    grid_counts = grid_solution.y
+    grid_concentration = dissolved_concentration(particle_masses @ grid_counts)
+    grid_mean = (sizes @ grid_counts) / grid_counts.sum(axis=0)
+    errors = np.array([
+        np.max(np.abs(grid_concentration - moment_concentration)),
+        np.max(np.abs(grid_mean - moment_mean_size)),
+    ])
+
+    # Measure the artificial spreading of the final size distribution.
+    final_grid_counts = grid_counts[:, -1]
+    final_grid_sd = np.sqrt(
+        np.average((sizes - grid_mean[-1])**2, weights=final_grid_counts)
+    )
+    order_text = "     —"
+    if previous_errors is not None and np.all(errors > 0) and np.all(previous_errors > 0):
+        c_order, mean_order = np.log2(previous_errors / errors)
+        order_text = f"{c_order:.3f} / {mean_order:.3f}"
+    print(
+        f"{size_step:9.2f} {errors[0]:19.6f} {errors[1]:21.4f}"
+        f" {final_grid_sd:15.2f}   {order_text}"
+    )
+    previous_errors = errors
+
+print(f"Final size SD from moments: {moment_final_sd:.2f} µm")
+
+# At the finest width, tighten the time solver tolerances to see whether
+# time integration contributes materially to the observed differences.
+fine_step = bin_width / 4
+_, fine_sizes, fine_masses, fine_seeds = build_size_grid(fine_step)
+tight_solution = solve_ivp(
+    population_balance,
+    (0.0, simulation_end_time),
+    fine_seeds,
+    args=(fine_masses, fine_step, c0, c_star, fitted_growth),
+    t_eval=output_times,
+    rtol=1e-9,
+    atol=1e-11,
+)
+if not tight_solution.success:
+    raise RuntimeError(tight_solution.message)
+
+tight_concentration = dissolved_concentration(fine_masses @ tight_solution.y)
+tight_mean = (fine_sizes @ tight_solution.y) / tight_solution.y.sum(axis=0)
+print(
+    f"Tighter tolerances at {fine_step:g} µm, maximum change: "
+    f"{np.max(np.abs(tight_concentration - grid_concentration)):.2e} g/kg, "
+    f"{np.max(np.abs(tight_mean - grid_mean)):.2e} µm"
+)
+
+
+# Step 5 – Compare operating conditions
+
+def run_operating_case(case_temperature, initial_concentration, size_step, growth_model):
+    equilibrium = 3.37 * np.exp(0.0359 * case_temperature)
+    available_mass = mass_basis_kg * (initial_concentration - equilibrium)
+    if available_mass <= 0:
+        return None
+
+    _, sizes, particle_masses, initial_counts = build_size_grid(size_step)
+
+    # The solver tracks total solid mass, including the original seeds.
+    target_mass = seed_mass + 0.95 * available_mass
+
+    def reaches_target(t, counts, *_):
+        # The event occurs when the solid mass reaches the recovery target.
+        return np.dot(counts, particle_masses) - target_mass
+
+    reaches_target.direction = 1
+    reaches_target.terminal = True
+
+    result = solve_ivp(
+        population_balance,
+        (0.0, simulation_end_time),
+        initial_counts,
+        args=(particle_masses, size_step, initial_concentration, equilibrium, growth_model),
+        events=reaches_target,
+        rtol=1e-7,
+        atol=1e-9,
+    )
+    if not result.success:
+        raise RuntimeError(result.message)
+    if not result.t_events[0].size:
+        return None
+
+    # Read the time and size-bin counts at the instant the target is reached.
+    time_s = result.t_events[0][0]
+    counts = result.y_events[0][0]
+
+    # Subtract the original seeds before calculating production per minute.
+    new_mass = np.dot(counts, particle_masses) - seed_mass
+    mean_size = np.dot(counts, sizes) / counts.sum()
+    size_std = np.sqrt(np.dot(counts, (sizes - mean_size)**2) / counts.sum())
+
+    return {
+        "temperature": case_temperature,
+        "c0": initial_concentration,
+        "time_s": time_s,
+        "new_mass": new_mass,
+        "productivity": new_mass / (time_s / 60),
+        "mean_size": mean_size,
+        "size_std": size_std,
+        "last_bin": result.y[-1].max(),
+    }
+
+
+# Test 49 combinations, including the reference case at 15 °C and 8 g/kg.
+temperatures = np.linspace(5.0, 20.0, 7)
+concentrations = np.linspace(7.0, 10.0, 7)
+
+# Use the measured growth rates as an alternative to the fitted growth law.
+# Interpolate only within the measured range and keep the nucleation law fixed.
+growth_interpolator = PchipInterpolator(S_measured, G_measured, extrapolate=False)
+
+
+def interpolated_growth(supersaturation):
+    if supersaturation <= 1.0:
+        return 0.0
+    if not S_measured[0] <= supersaturation <= S_measured[-1]:
+        raise ValueError(f"Supersaturation {supersaturation:g} is outside the growth data.")
+    return float(growth_interpolator(supersaturation))
+
+
+def screen_operating_conditions(label, growth_model):
+    cases = []
+    print(f"\n{label} at 95% recovery")
+    print(" T (°C)   c0 (g/kg)   Time (s)   New mass (g)   g/min   Mean ± SD (µm)")
+
+    for T in temperatures:
+        for starting_c in concentrations:
+            case = run_operating_case(T, starting_c, bin_width, growth_model)
+            if case is None:
+                print(f"{T:7.1f} {starting_c:11.1f}   Recovery target not reached within 24 h")
+                continue
+
+            cases.append(case)
+            print(
+                f"{T:7.1f} {starting_c:11.1f} {case['time_s']:10.2f} "
+                f"{case['new_mass']:14.3f} {case['productivity']:7.3f} "
+                f"{case['mean_size']:8.2f} ± {case['size_std']:.2f}"
+            )
+
+    print(f"Cases reaching target: {len(cases)}/{len(temperatures) * len(concentrations)}")
+    if cases:
+        best = max(cases, key=lambda case: case["productivity"])
+        print(
+            f"Best tested case: {best['temperature']:g} °C, {best['c0']:g} g/kg, "
+            f"{best['time_s']:.2f} s, {best['productivity']:.3f} g/min"
+        )
+    return cases
+
+
+cases = screen_operating_conditions("Fitted growth equation", fitted_growth)
+screen_operating_conditions("Interpolated growth data", interpolated_growth)
+
+# Rerun the two most productive cases with half the bin width.
+leading_cases = sorted(cases, key=lambda case: case["productivity"], reverse=True)[:2]
+print("\nGrid check for the two leading cases")
+
+for coarse in leading_cases:
+    fine = run_operating_case(
+        coarse["temperature"], coarse["c0"], bin_width / 2, fitted_growth
+    )
+    if fine is None:
+        print("Finer grid did not reach the target.")
+        continue
+
+    print(
+        f"{coarse['temperature']:g} °C, {coarse['c0']:g} g/kg: "
+        f"{coarse['productivity']:.3f} to {fine['productivity']:.3f} g/min, "
+        f"{coarse['mean_size']:.2f} to {fine['mean_size']:.2f} µm"
+    )
+
+if cases:
+    last_bin_max = max(case["last_bin"] for case in cases)
+    print(f"Maximum last-bin count across successful fitted cases: {last_bin_max:.2e}")
+
+# Plot the fitted cases, connecting concentrations at each temperature.
+fig_operating, ax_operating = plt.subplots(figsize=(6.5, 4), layout="constrained")
+
+for T in temperatures:
+    group = [case for case in cases if case["temperature"] == T]
+    if not group:
+        continue
+    ax_operating.plot(
+        [case["mean_size"] for case in group],
+        [case["productivity"] for case in group],
+        marker="o",
+        label=f"{T:g} °C",
+    )
+
+    last_case = group[-1]
+    ax_operating.annotate(
+        f"{last_case['c0']:g}",
+        (last_case["mean_size"], last_case["productivity"]),
+        xytext=(4, 4),
+        textcoords="offset points",
+    )
+
+ax_operating.set(
+    xlabel="Number-weighted mean crystal size (µm)",
+    ylabel="Productivity (g/min)",
+    title="Operating cases at 95% recovery (fitted growth)",
+)
+ax_operating.legend(title="Temperature")
+plt.show()

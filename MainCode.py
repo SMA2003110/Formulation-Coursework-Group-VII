@@ -430,9 +430,29 @@ def run_operating_case(case_temperature, initial_concentration, size_step, growt
     }
 
 
-# Test 49 combinations, including the reference case at 15 °C and 8 g/kg.
-temperatures = np.linspace(5.0, 20.0, 7)
-concentrations = np.linspace(7.0, 10.0, 7)
+# The concentration ceiling defines the sensitivity study. The kinetic data
+# supply a separate limit on initial supersaturation at each temperature.
+temperatures = np.arange(0.0, 21.0, 1.0)
+concentrations = np.arange(7.0, 15.25, 0.25)
+concentration_ceiling = concentrations[-1]
+max_supersaturation = S_measured.max()
+operating_points = []
+
+for T in temperatures:
+    equilibrium = 3.37 * np.exp(0.0359 * T)
+    kinetic_limit = max_supersaturation * equilibrium
+    operating_points.extend(
+        (T, c) for c in concentrations if equilibrium < c <= kinetic_limit
+    )
+    # Include the kinetic boundary even when it falls between grid points.
+    if concentrations[0] <= kinetic_limit < concentration_ceiling:
+        operating_points.append((T, kinetic_limit))
+
+# Include the intersection of the concentration ceiling and the kinetic limit.
+boundary_temperature = np.log(concentration_ceiling / (3.37 * max_supersaturation)) / 0.0359
+if temperatures[0] <= boundary_temperature <= temperatures[-1]:
+    operating_points.append((boundary_temperature, concentration_ceiling))
+operating_points = sorted(set(operating_points))
 
 # Use the measured growth rates as an alternative to the fitted growth law.
 # Interpolate only within the measured range and keep the nucleation law fixed.
@@ -442,9 +462,10 @@ growth_interpolator = PchipInterpolator(S_measured, G_measured, extrapolate=Fals
 def interpolated_growth(supersaturation):
     if supersaturation <= 1.0:
         return 0.0
-    if not S_measured[0] <= supersaturation <= S_measured[-1]:
+    # Allow floating-point roundoff when reconstructing S at the upper endpoint.
+    if not S_measured[0] <= supersaturation <= max_supersaturation + 1e-12:
         raise ValueError(f"Supersaturation {supersaturation:g} is outside the growth data.")
-    return float(growth_interpolator(supersaturation))
+    return float(growth_interpolator(min(supersaturation, max_supersaturation)))
 
 
 def screen_operating_conditions(label, growth_model):
@@ -452,30 +473,30 @@ def screen_operating_conditions(label, growth_model):
     print(f"\n{label} at 95% recovery")
     print(" T (°C)   c0 (g/kg)   Time (s)   New mass (g)   g/min   Mean ± SD (µm)")
 
-    for T in temperatures:
-        for starting_c in concentrations:
-            case = run_operating_case(T, starting_c, bin_width, growth_model)
-            if case is None:
-                print(f"{T:7.1f} {starting_c:11.1f}   Recovery target not reached within 24 h")
-                continue
+    for T, starting_c in operating_points:
+        case = run_operating_case(T, starting_c, bin_width, growth_model)
+        if case is None:
+            print(f"{T:7.2f} {starting_c:11.3f}   Recovery target not reached within 24 h")
+            continue
 
-            cases.append(case)
-            print(
-                f"{T:7.1f} {starting_c:11.1f} {case['time_s']:10.2f} "
-                f"{case['new_mass']:14.3f} {case['productivity']:7.3f} "
-                f"{case['mean_size']:8.2f} ± {case['size_std']:.2f}"
-            )
+        cases.append(case)
+        print(
+            f"{T:7.2f} {starting_c:11.3f} {case['time_s']:10.2f} "
+            f"{case['new_mass']:14.3f} {case['productivity']:7.3f} "
+            f"{case['mean_size']:8.2f} ± {case['size_std']:.2f}"
+        )
 
-    print(f"Cases reaching target: {len(cases)}/{len(temperatures) * len(concentrations)}")
+    print(f"Cases reaching target: {len(cases)}/{len(operating_points)}")
     if cases:
         best = max(cases, key=lambda case: case["productivity"])
         print(
-            f"Best tested case: {best['temperature']:g} °C, {best['c0']:g} g/kg, "
+            f"Best tested case: {best['temperature']:.2f} °C, {best['c0']:g} g/kg, "
             f"{best['time_s']:.2f} s, {best['productivity']:.3f} g/min"
         )
     return cases
 
 
+print(f"\nExtended sweep: {len(operating_points)} cases, S0 ≤ {max_supersaturation:.6f}")
 cases = screen_operating_conditions("Fitted growth equation", fitted_growth)
 screen_operating_conditions("Interpolated growth data", interpolated_growth)
 
@@ -501,10 +522,10 @@ if cases:
     last_bin_max = max(case["last_bin"] for case in cases)
     print(f"Maximum last-bin count across successful fitted cases: {last_bin_max:.2e}")
 
-# Plot the fitted cases, connecting concentrations at each temperature.
+# Show representative fitted curves and mark the best case in the full sweep.
 fig_operating, ax_operating = plt.subplots(figsize=(6.5, 4), layout="constrained")
 
-for T in temperatures:
+for T in temperatures[::5]:
     group = [case for case in cases if case["temperature"] == T]
     if not group:
         continue
@@ -515,12 +536,15 @@ for T in temperatures:
         label=f"{T:g} °C",
     )
 
-    last_case = group[-1]
-    ax_operating.annotate(
-        f"{last_case['c0']:g}",
-        (last_case["mean_size"], last_case["productivity"]),
-        xytext=(4, 4),
-        textcoords="offset points",
+if leading_cases:
+    best = leading_cases[0]
+    ax_operating.scatter(
+        best["mean_size"],
+        best["productivity"],
+        marker="*",
+        s=100,
+        color="black",
+        label=f"Best: {best['temperature']:.2f} °C, {best['c0']:g} g/kg",
     )
 
 ax_operating.set(
@@ -528,5 +552,5 @@ ax_operating.set(
     ylabel="Productivity (g/min)",
     title="Operating cases at 95% recovery (fitted growth)",
 )
-ax_operating.legend(title="Temperature")
+ax_operating.legend()
 plt.show()

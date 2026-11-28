@@ -375,7 +375,7 @@ print(
 )
 
 
-# Step 5 – Compare operating conditions
+# Compare operating conditions
 
 def run_operating_case(case_temperature, initial_concentration, size_step, growth_model):
     equilibrium = 3.37 * np.exp(0.0359 * case_temperature)
@@ -522,7 +522,7 @@ if cases:
     last_bin_max = max(case["last_bin"] for case in cases)
     print(f"Maximum last-bin count across successful fitted cases: {last_bin_max:.2e}")
 
-# Show representative fitted curves and mark the best case in the full sweep.
+# Show representative fitted curves and mark the recommended 11 °C setpoint.
 fig_operating, ax_operating = plt.subplots(figsize=(6.5, 4), layout="constrained")
 
 for T in temperatures[::5]:
@@ -536,15 +536,18 @@ for T in temperatures[::5]:
         label=f"{T:g} °C",
     )
 
-if leading_cases:
-    best = leading_cases[0]
+recommended = next(
+    (case for case in cases if case["temperature"] == 11.0 and case["c0"] == 15.0),
+    None,
+)
+if recommended is not None:
     ax_operating.scatter(
-        best["mean_size"],
-        best["productivity"],
+        recommended["mean_size"],
+        recommended["productivity"],
         marker="*",
         s=100,
         color="black",
-        label=f"Best: {best['temperature']:.2f} °C, {best['c0']:g} g/kg",
+        label=f"Recommended: {recommended['temperature']:g} °C, {recommended['c0']:g} g/kg",
     )
 
 ax_operating.set(
@@ -553,4 +556,150 @@ ax_operating.set(
     title="Operating cases at 95% recovery (fitted growth)",
 )
 ax_operating.legend()
+
+# Figure 1
+blue = "#0072B2"
+orange = "#D55E00"
+green = "#008060"
+
+with plt.rc_context({
+    "font.family": "sans-serif",
+    "font.size": 9,
+    "axes.labelsize": 9,
+    "axes.titlesize": 10,
+    "axes.titleweight": "medium",
+    "axes.linewidth": 0.7,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "xtick.labelsize": 8.5,
+    "ytick.labelsize": 8.5,
+    "legend.fontsize": 8,
+    "legend.frameon": False,
+    "lines.linewidth": 1.6,
+    "pdf.fonttype": 42,
+}):
+    fig, axes = plt.subplots(
+        2, 2, figsize=(6.85, 4.65), layout="constrained"
+    )
+    ax_a, ax_b, ax_c, ax_d = axes.flat
+
+    # (a) Growth rates near saturation
+    S_zoom = np.linspace(1.0, 1.4, 250)
+    near_saturation = (S_measured >= 1.0) & (S_measured <= 1.4)
+
+    ax_a.plot(
+        S_zoom, growth_rate(S_zoom, k1, k2),
+        color=blue, label="Fitted law",
+    )
+    ax_a.plot(
+        S_zoom, growth_interpolator(S_zoom),
+        color=orange, linestyle="--", label="Interpolation",
+    )
+    ax_a.scatter(
+        S_measured[near_saturation], G_measured[near_saturation],
+        s=18, facecolors="white", edgecolors="black",
+        linewidths=0.8, zorder=4, label="Measured",
+    )
+    ax_a.set_title("(a) Growth near saturation", loc="left")
+    ax_a.set(
+        xlabel="Supersaturation, S",
+        ylabel="Growth rate (µm s⁻¹)",
+        xlim=(0.99, 1.41),
+        ylim=(-0.15, 8),
+    )
+    ax_a.set_xticks([1.0, 1.1, 1.2, 1.3, 1.4])
+    ax_a.legend(loc="upper left")
+
+    # (b) Reference concentration over the first 60 s
+    ax_b.plot(
+        solution.t, concentration_over_time,
+        color="#56B4E9", linewidth=2.8, zorder=2, label="Size bins",
+    )
+    ax_b.plot(
+        moment_solution.t, moment_concentration,
+        color="#222222", linewidth=1.2, linestyle=(0, (4, 3)),
+        zorder=3, label="Method of moments",
+    )
+    ax_b.axhline(
+        c_star, color="#777777", linewidth=1.0, linestyle=":",
+        zorder=1, label="Equilibrium",
+    )
+    ax_b.set_title("(b) Reference concentration", loc="left")
+    ax_b.set(
+        xlabel="Time (s)",
+        ylabel="Dissolved Optimus (g kg⁻¹)",
+        xlim=(0, 60),
+        ylim=(5.6, 8.1),
+    )
+    ax_b.set_xticks([0, 15, 30, 45, 60])
+    ax_b.legend(loc="upper right")
+
+    # (c) Initial, intermediate and final crystal-size distributions
+    mid = np.argmin(np.abs(solution.t - 5.0))
+    profiles = (
+        (seed_counts, "Start", blue),
+        (solution.y[:, mid], f"{solution.t[mid]:.1f} s", orange),
+        (final_counts, "24 h", green),
+    )
+
+    for counts, label, colour in profiles:
+        ax_c.stairs(
+            counts / 1000, bin_edges, baseline=None,
+            color=colour, label=label,
+        )
+
+    ax_c.set_title("(c) Reference crystal sizes", loc="left")
+    ax_c.set(
+        xlabel="Crystal size (µm)",
+        ylabel="Crystals per bin (×10³)",
+        xlim=(60, 200),
+        ylim=(0, 48),
+    )
+    ax_c.legend(loc="upper right")
+
+    # (d) Productivity at 95% recovery using the fitted growth law
+    sweep_styles = (
+        (0,  "#1f77b4", "o"),
+        (5,  "#ff7f0e", "s"),
+        (10, "#2ca02c", "^"),
+        (15, "#d62728", "D"),
+        (20, "#9467bd", "v"),
+    )
+
+    for sweep_temperature, colour, marker in sweep_styles:
+        group = [
+            case for case in cases
+            if case["temperature"] == sweep_temperature
+        ]
+        ax_d.plot(
+            [case["mean_size"] for case in group],
+            [case["productivity"] for case in group],
+            color=colour, marker=marker, markersize=2.5,
+            label=f"{sweep_temperature} °C",
+        )
+
+    if recommended is not None:
+        ax_d.scatter(
+            recommended["mean_size"],
+            recommended["productivity"],
+            marker="*", s=75, color="black", zorder=5,
+            label="11 °C, 15 g kg⁻¹",
+        )
+
+    ax_d.set_title("(d) Operating conditions", loc="left")
+    ax_d.set(
+        xlabel="Number-weighted mean size (µm)",
+        ylabel="Productivity (g min⁻¹)",
+        xlim=(95, 225),
+        ylim=(0, 88),
+    )
+    ax_d.legend(loc="upper left", ncol=2, columnspacing=0.9)
+
+    for ax in axes.flat:
+        ax.tick_params(direction="out", length=3, width=0.7)
+
+    fig.savefig("Optimus_Figure_1.pdf")
+    fig.savefig("Optimus_Figure_1.png", dpi=400)
+
+
 plt.show()
